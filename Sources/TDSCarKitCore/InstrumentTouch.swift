@@ -94,3 +94,68 @@ public struct InstrumentTouchDecoder {
     /// 会话重连时清空，避免残留手指。
     public mutating func reset() { held.removeAll() }
 }
+
+/// Draft single-contact wire format for issue #433. One instance per session.
+/// Feed on a serial queue. Call expire on a timer and disconnect on session end.
+/// The caller must close the stream on invalid input. No network access here.
+public struct JPEGTouchReader {
+    public enum Event: Equatable {
+        case contact(x: Double, y: Double)
+        case release
+        case invalid
+    }
+    private var partial = [UInt8]()
+    private var lastContact: UInt64?
+    private var closed = false
+    private let width: Int
+    private let height: Int
+
+    public init?(width: Int, height: Int) {
+        guard (2...65536).contains(width), (2...65536).contains(height) else { return nil }
+        self.width = width
+        self.height = height
+    }
+
+    public mutating func feed<S: Sequence>(_ bytes: S, nowMilliseconds: UInt64,
+                                           emit: (Event) -> Void) where S.Element == UInt8 {
+        guard !closed else { return }
+        if let event = expire(nowMilliseconds: nowMilliseconds) { emit(event) }
+        for byte in bytes {
+            partial.append(byte)
+            guard partial.count == 5 else { continue }
+            let flag = partial[0]
+            let x = Int(partial[1]) * 256 + Int(partial[2])
+            let y = Int(partial[3]) * 256 + Int(partial[4])
+            partial.removeAll(keepingCapacity: true)
+            guard flag <= 1, x < width, y < height else {
+                if let event = disconnect() { emit(event) }
+                emit(.invalid)
+                return
+            }
+            if flag == 0 {
+                if let event = release() { emit(event) }
+            } else {
+                lastContact = nowMilliseconds
+                emit(.contact(x: Double(x) / Double(width - 1), y: Double(y) / Double(height - 1)))
+            }
+        }
+    }
+
+    private mutating func release() -> Event? {
+        guard lastContact != nil else { return nil }
+        lastContact = nil
+        return .release
+    }
+
+    public mutating func expire(nowMilliseconds: UInt64) -> Event? {
+        guard let last = lastContact, nowMilliseconds >= last,
+              nowMilliseconds - last >= 500 else { return nil }
+        return release()
+    }
+
+    public mutating func disconnect() -> Event? {
+        closed = true
+        partial.removeAll()
+        return release()
+    }
+}
